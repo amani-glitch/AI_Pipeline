@@ -132,22 +132,24 @@ class PipelineOrchestrator:
                     )
                     continue
 
-                # ── DOMAIN_REGISTER: skip unless a domain is to be bought ──
+                # ── DOMAIN_REGISTER: adopt the domain, or buy it ──────────
                 # Both prod (static site on a bucket) and Cloud Run websites
-                # can own a real domain, so the step is gated on the domain
-                # and the user's confirmation, not on the mode.
+                # can own a real domain, so the step is gated on the domain,
+                # not on the mode. It runs whether or not a purchase was
+                # confirmed: a domain the project already holds is adopted
+                # here, and that is where its registry is repointed at the
+                # zone this project writes records into.
                 if step == PipelineStep.DOMAIN_REGISTER:
-                    buys_domain = ctx.config.mode in (
+                    has_domain = ctx.config.mode in (
                         DeploymentMode.PROD, DeploymentMode.CLOUDRUN,
                     ) and bool(ctx.config.domain)
                     auto_register = self._settings.PROD_AUTO_REGISTER_DOMAINS
-                    confirmed = ctx.config.domain_purchase_confirmed
-                    if not (buys_domain and auto_register and confirmed):
+                    if not (has_domain and auto_register):
                         crud.update_step_status(
                             db, deployment_id, step.value, StepStatus.SKIPPED.value,
                         )
                         log_cb(
-                            "Achat de domaine non requis — étape ignorée",
+                            "Aucun domaine à préparer — étape ignorée",
                             level=LogLevel.INFO.value, step=step.value,
                         )
                         continue
@@ -501,15 +503,15 @@ class PipelineOrchestrator:
         )
 
     async def _step_domain_register(self, ctx: PipelineContext, log_cb: Callable) -> None:
-        """Purchase a domain via Cloud Domains API."""
+        """Adopt a domain Google Cloud already holds, or buy it."""
         from services.domain_service import DomainService
 
         domain = ctx.config.domain
         if not domain:
-            raise RuntimeError("Aucun domaine spécifié pour l'achat.")
+            raise RuntimeError("Aucun domaine spécifié.")
 
         log_cb(
-            f"Achat du domaine {domain} en cours...",
+            f"Préparation du domaine {domain}...",
             level=LogLevel.INFO.value,
             step=PipelineStep.DOMAIN_REGISTER.value,
         )
@@ -523,11 +525,24 @@ class PipelineOrchestrator:
 
         service = DomainService(self._settings)
         result = await asyncio.to_thread(
-            lambda: service.register_domain(domain, log=_log)
+            lambda: service.register_domain(
+                domain,
+                purchase_confirmed=ctx.config.domain_purchase_confirmed,
+                log=_log,
+            )
         )
 
         if not result.success:
             raise RuntimeError(result.message)
+
+        # The domain is usable but something needs the user's hand — most
+        # often nameservers that could not be repointed automatically.
+        if result.warning:
+            log_cb(
+                result.warning,
+                level=LogLevel.WARNING.value,
+                step=PipelineStep.DOMAIN_REGISTER.value,
+            )
 
         # The zone was created here, before the domain was bought, so the
         # registration carries its real nameservers. INFRA only adds records

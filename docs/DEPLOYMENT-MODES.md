@@ -297,6 +297,36 @@ Client → https://client-site.com/index.html
 8. Uploader les fichiers
 9. Invalider le cache CDN
 
+### Domaine deja enregistre dans Google Cloud
+
+L'etape `DOMAIN_REGISTER` ne fait pas que acheter : elle **prepare** le domaine.
+Si Google Cloud detient deja le nom — registration Cloud Domains ou simple zone
+Cloud DNS — rien n'est achete et le deploiement continue dessus :
+
+```
+1. La zone Cloud DNS du domaine est reutilisee (ou creee si elle manque)
+2. Si le nom est une registration Cloud Domains, ses nameservers sont compares
+   a ceux de cette zone
+3. S'ils different (cas d'un domaine achete depuis la console, qui garde les
+   nameservers Google Domains), la registration est repointee sur la zone
+4. Si le repointage echoue, le deploiement continue et un AVERTISSEMENT donne
+   les nameservers a mettre a la main
+```
+
+Sans cette etape, un domaine achete depuis la console resout via des
+nameservers que WebDeploy n'ecrit jamais : les records A pointant sur le LB
+partent dans une zone que personne n'interroge, et le site ne monte jamais.
+
+### Confidentialite WHOIS selon le TLD
+
+Chaque registre publie la liste des `ContactPrivacy` qu'il accepte, et refuse
+toute la commande si la valeur envoyee n'y est pas — `.fr` n'accepte pas
+`REDACTED_CONTACT_DATA`, le defaut de `DOMAINS_CONTACT_PRIVACY`. Avant l'achat,
+`retrieveRegisterParameters` est interroge et la valeur configuree n'est gardee
+que si le TLD l'accepte ; sinon la plus protectrice des valeurs supportees est
+utilisee (`PRIVATE` > `REDACTED` > `PUBLIC`), et le passage en `PUBLIC` est
+ecrit dans les logs du deploiement.
+
 ### Workflow DNS (domaine externe)
 
 Si le domaine est enregistre chez un registrar externe (GoDaddy, OVH...) :
@@ -363,6 +393,7 @@ Le champ `domain` du mode Cloud Run declenche en plus :
 
 | Etape | Ressource |
 |-------|-----------|
+| Domaine deja dans le projet | Adopte tel quel — aucun achat, la registration est repointee sur la zone du projet si besoin |
 | Achat du domaine (si libre + confirme) | Registration Cloud Domains, contact WHOIS `DOMAINS_CONTACT_*` |
 | Zone DNS | Zone Cloud DNS `{domaine}-zone`, creee **avant** l'achat |
 | Routage | Host rule `wd-appd-{domaine}` → le meme backend service |

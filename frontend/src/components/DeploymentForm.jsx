@@ -895,7 +895,7 @@ export default function DeploymentForm() {
               {domainStatus === "owned" && (
                 <div className="mt-2 flex items-center gap-2 text-sm text-emerald-600">
                   <CheckCircle className="w-4 h-4" />
-                  Domaine d&eacute;j&agrave; enregistr&eacute; dans le projet GCP
+                  Domaine d&eacute;j&agrave; dans Google Cloud &mdash; il sera r&eacute;utilis&eacute;, aucun achat
                 </div>
               )}
               {domainStatus === "available" && (
@@ -1111,7 +1111,7 @@ export default function DeploymentForm() {
               {domain.trim() && domainStatus === "owned" && (
                 <div className="flex items-center gap-2 text-sm text-emerald-600">
                   <CheckCircle className="w-4 h-4" />
-                  Domaine d&eacute;j&agrave; enregistr&eacute; dans le projet GCP
+                  Domaine d&eacute;j&agrave; dans Google Cloud &mdash; il sera r&eacute;utilis&eacute;, aucun achat
                 </div>
               )}
               {domain.trim() && domainStatus === "available" && (

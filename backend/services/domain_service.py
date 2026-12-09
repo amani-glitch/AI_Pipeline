@@ -15,6 +15,7 @@ from typing import Optional
 
 from google.api_core import exceptions as gcp_exceptions
 from google.cloud import domains_v1
+from google.protobuf import field_mask_pb2
 from google.type import postal_address_pb2
 from googleapiclient.discovery import build as api_build
 
@@ -47,6 +48,12 @@ class DomainRegisterResult:
     name_servers: list[str] = field(default_factory=list)
     zone_created: bool = False
     already_registered: bool = False
+    #: True when the registration was repointed at this project's DNS zone.
+    registry_updated: bool = False
+    #: Non-fatal problem worth showing the user (empty when all went well).
+    warning: str = ""
+    #: WHOIS privacy actually used, which is not always the configured one.
+    privacy: str = ""
 
 
 class DomainService:
@@ -276,7 +283,69 @@ class DomainService:
             if not str(getattr(self._settings, key, "") or "").strip()
         ]
 
-    def _contact_settings(self) -> domains_v1.ContactSettings:
+    #: Fallback order when the registry refuses the configured privacy,
+    #: most protective first.  Each TLD publishes its own list and a
+    #: registration carrying an unsupported value is rejected outright
+    #: (``.fr``, for one, does not take ``REDACTED_CONTACT_DATA``).
+    _PRIVACY_PREFERENCE = (
+        "PRIVATE_CONTACT_DATA",
+        "REDACTED_CONTACT_DATA",
+        "PUBLIC_CONTACT_DATA",
+    )
+
+    def _configured_privacy(self) -> domains_v1.ContactPrivacy:
+        name = (self._settings.DOMAINS_CONTACT_PRIVACY or "REDACTED_CONTACT_DATA").strip().upper()
+        return getattr(
+            domains_v1.ContactPrivacy,
+            name,
+            domains_v1.ContactPrivacy.REDACTED_CONTACT_DATA,
+        )
+
+    def resolve_privacy(
+        self,
+        supported=None,
+        *,
+        log=lambda msg: None,
+    ) -> domains_v1.ContactPrivacy:
+        """The WHOIS privacy to register with, given what the TLD accepts.
+
+        ``supported`` is the registry's own list (``RegisterParameters.
+        supported_privacy``). The configured value wins whenever it is on
+        that list; otherwise the most protective supported one is used,
+        rather than letting the registry reject the order after the fact.
+        """
+        configured = self._configured_privacy()
+        unspecified = domains_v1.ContactPrivacy.CONTACT_PRIVACY_UNSPECIFIED
+        allowed = [
+            domains_v1.ContactPrivacy(value)
+            for value in (supported or ())
+            if domains_v1.ContactPrivacy(value) != unspecified
+        ]
+        if not allowed or configured in allowed:
+            return configured
+
+        for name in self._PRIVACY_PREFERENCE:
+            candidate = getattr(domains_v1.ContactPrivacy, name)
+            if candidate in allowed:
+                extra = (
+                    " — les coordonnées seront publiées dans le WHOIS"
+                    if candidate == domains_v1.ContactPrivacy.PUBLIC_CONTACT_DATA
+                    else ""
+                )
+                log(
+                    f"Confidentialité WHOIS {configured.name} refusée par ce TLD "
+                    f"(accepté: {', '.join(p.name for p in allowed)}) — "
+                    f"bascule sur {candidate.name}{extra}"
+                )
+                return candidate
+        return configured
+
+    def _contact_settings(
+        self,
+        supported=None,
+        *,
+        log=lambda msg: None,
+    ) -> domains_v1.ContactSettings:
         """The registrant/admin/technical contact written into WHOIS."""
         s = self._settings
         recipient = (s.DOMAINS_CONTACT_NAME or s.DOMAINS_CONTACT_COMPANY or "").strip()
@@ -296,26 +365,148 @@ class DomainService:
             email=s.DOMAINS_CONTACT_EMAIL,
             phone_number=s.DOMAINS_CONTACT_PHONE,
         )
-        privacy = getattr(
-            domains_v1.ContactPrivacy,
-            (s.DOMAINS_CONTACT_PRIVACY or "REDACTED_CONTACT_DATA").strip().upper(),
-            domains_v1.ContactPrivacy.REDACTED_CONTACT_DATA,
-        )
         return domains_v1.ContactSettings(
-            privacy=privacy,
+            privacy=self.resolve_privacy(supported, log=log),
             registrant_contact=contact,
             admin_contact=contact,
             technical_contact=contact,
         )
 
     def _register_parameters(self, domain: str):
-        """``RegisterParameters`` for *domain* (price, availability, notices)."""
+        """``RegisterParameters`` for *domain* (price, notices, privacy).
+
+        ``retrieveRegisterParameters`` answers for one exact name and is the
+        only call guaranteed to fill ``supported_privacy`` — which decides
+        whether the registry will accept the contact settings at all.
+        ``searchDomains`` is a suggestion engine and stays as a fallback.
+        """
         client = self._get_domains_client()
+        try:
+            response = client.retrieve_register_parameters(
+                location=self._parent, domain_name=domain,
+            )
+            if response.register_parameters.domain_name == domain:
+                return response.register_parameters
+        except Exception as exc:
+            logger.warning(
+                "retrieveRegisterParameters failed for %s: %s — falling back to search",
+                domain, exc,
+            )
         response = client.search_domains(query=domain, location=self._parent)
         for params in response.register_parameters:
             if params.domain_name == domain:
                 return params
         return None
+
+    # ── Adopt a domain the project already holds ─────────────────────
+
+    @staticmethod
+    def _ns_key(name_servers) -> set[str]:
+        """Nameservers as a comparable set (case and trailing dot ignored)."""
+        return {
+            str(ns).strip().rstrip(".").lower()
+            for ns in name_servers or ()
+            if str(ns).strip()
+        }
+
+    @staticmethod
+    def _registration_nameservers(registration) -> list[str]:
+        """The nameservers a Cloud Domains registration is delegated to."""
+        settings = registration.dns_settings
+        custom = getattr(settings, "custom_dns", None)
+        if custom is not None and custom.name_servers:
+            return [ns.rstrip(".") for ns in custom.name_servers]
+        google_dns = getattr(settings, "google_domains_dns", None)
+        if google_dns is not None and google_dns.name_servers:
+            return [ns.rstrip(".") for ns in google_dns.name_servers]
+        return []
+
+    def _align_registration_nameservers(
+        self, domain: str, name_servers: list[str], *, log,
+    ) -> tuple[bool, str]:
+        """Point a Cloud Domains registration at this project's DNS zone.
+
+        Returns ``(updated, warning)``. A domain registered from the console
+        keeps Google Domains' own nameservers, so the records WebDeploy
+        writes in its managed zone are never served and the site never comes
+        up. Repointing is a no-op when the registry already matches, and the
+        domain is left alone when it is not a Cloud Domains registration —
+        there the nameservers are for the user to set at their registrar.
+        """
+        registration_name = f"{self._parent}/registrations/{domain}"
+        try:
+            client = self._get_domains_client()
+            registration = client.get_registration(name=registration_name)
+        except gcp_exceptions.NotFound:
+            return False, ""
+        except Exception as exc:
+            logger.warning("Could not read the registration of %s: %s", domain, exc)
+            return False, ""
+
+        current = self._registration_nameservers(registration)
+        if self._ns_key(current) == self._ns_key(name_servers):
+            log(f"Le registre de {domain} pointe déjà sur la zone DNS du projet.")
+            return False, ""
+
+        log(
+            f"Serveurs de noms de {domain} chez le registre: "
+            f"{', '.join(current) or 'aucun'} → {', '.join(name_servers)}"
+        )
+        try:
+            operation = client.configure_dns_settings(
+                request=domains_v1.ConfigureDnsSettingsRequest(
+                    registration=registration_name,
+                    dns_settings=domains_v1.DnsSettings(
+                        custom_dns=domains_v1.DnsSettings.CustomDns(
+                            name_servers=list(name_servers),
+                        ),
+                    ),
+                    update_mask=field_mask_pb2.FieldMask(paths=["custom_dns"]),
+                )
+            )
+            operation.result(timeout=600)
+        except Exception as exc:
+            logger.exception("Could not repoint %s at the project DNS zone", domain)
+            return False, (
+                f"Les serveurs de noms de {domain} n'ont pas pu être mis à jour "
+                f"automatiquement ({exc}). Configurez-les sur: "
+                f"{', '.join(name_servers)}."
+            )
+
+        log(f"Registre mis à jour — {domain} résout via la zone DNS du projet.")
+        return True, ""
+
+    def adopt_domain(self, domain: str, *, log=lambda msg: None) -> DomainRegisterResult:
+        """Continue a deployment on a domain the project already holds.
+
+        Nothing is bought. The zone that will carry the site's records is
+        created if it is missing, and a Cloud Domains registration is
+        repointed at it when it still resolves somewhere else.
+        """
+        zone_name, name_servers, created = self.ensure_dns_zone(domain)
+        log(
+            f"Domaine {domain} déjà dans le projet — zone DNS {zone_name} "
+            f"{'créée' if created else 'réutilisée'}, aucun achat nécessaire."
+        )
+        updated, warning = self._align_registration_nameservers(
+            domain, name_servers, log=log,
+        )
+        return DomainRegisterResult(
+            success=True,
+            message=(
+                f"Domaine {domain} déjà enregistré dans Google Cloud — "
+                f"déploiement sur ce domaine."
+            ),
+            zone_name=zone_name,
+            # Nameservers are instructions for the user's registrar: there is
+            # nothing to retype when the zone was already there, or when the
+            # registry was just repointed from here.
+            name_servers=name_servers if (created and not updated) else [],
+            zone_created=created,
+            already_registered=True,
+            registry_updated=updated,
+            warning=warning,
+        )
 
     def _existing_zone_nameservers(self, domain: str) -> list[str]:
         """Nameservers of the zone already serving *domain*, if any."""
@@ -355,9 +546,16 @@ class DomainService:
         *,
         name_servers: Optional[list[str]] = None,
         validate_only: bool = False,
+        purchase_confirmed: bool = True,
         log=lambda msg: None,
     ) -> DomainRegisterResult:
-        """Buy *domain* through Cloud Domains and point it at Cloud DNS.
+        """Make *domain* usable: adopt it if we hold it, else buy it.
+
+        A domain Google Cloud already holds — a Cloud Domains registration
+        or just a managed zone — is adopted and the deployment carries on
+        with it. Only a name the project does not hold is bought, and only
+        when ``purchase_confirmed``; otherwise nothing is spent and the
+        deployment still goes ahead on the user's own registrar.
 
         A Cloud DNS zone for the domain is created first (unless one exists,
         or ``name_servers`` is supplied) and the registration is submitted
@@ -378,7 +576,7 @@ class DomainService:
                 ),
             )
 
-        # Already ours? Nothing to buy — but the DNS zone must still exist.
+        # Already ours? Nothing to buy — but the DNS must line up.
         check_result = self.check_domain(domain)
         if check_result.status == "owned":
             if validate_only:
@@ -388,19 +586,26 @@ class DomainService:
                     name_servers=self._existing_zone_nameservers(domain),
                     already_registered=True,
                 )
-            zone_name, nameservers, created = self.ensure_dns_zone(domain)
+            return self.adopt_domain(domain, log=log)
+
+        if check_result.status != "available":
+            if purchase_confirmed:
+                return DomainRegisterResult(
+                    success=False,
+                    message=f"Impossible d'acheter {domain}: {check_result.message}",
+                )
+            # Held at another registrar: there is nothing to buy here and
+            # nothing to fail over. The site is still built, and the user
+            # points that registrar at the zone INFRA creates.
+            return DomainRegisterResult(success=True, message=check_result.message)
+
+        if not purchase_confirmed:
             return DomainRegisterResult(
                 success=True,
-                message=f"Domaine {domain} déjà enregistré — aucun achat nécessaire.",
-                zone_name=zone_name,
-                name_servers=nameservers if created else [],
-                zone_created=created,
-                already_registered=True,
-            )
-        if check_result.status != "available":
-            return DomainRegisterResult(
-                success=False,
-                message=f"Impossible d'acheter {domain}: {check_result.message}",
+                message=(
+                    f"Domaine {domain} disponible à l'achat, mais l'achat n'a pas été "
+                    f"confirmé — rien n'a été acheté, le déploiement continue."
+                ),
             )
 
         try:
@@ -435,9 +640,14 @@ class DomainService:
                 dns_settings=domains_v1.DnsSettings(
                     custom_dns=domains_v1.DnsSettings.CustomDns(name_servers=nameservers),
                 ),
-                contact_settings=self._contact_settings(),
+                # The registry decides which WHOIS privacy it accepts, and
+                # rejects the whole order over an unsupported one.
+                contact_settings=self._contact_settings(
+                    params.supported_privacy, log=log,
+                ),
                 labels={"managed-by": "webdeploy"},
             )
+            privacy = registration.contact_settings.privacy.name
 
             price = params.yearly_price
             amount = price.units + price.nanos / 1e9
@@ -474,6 +684,7 @@ class DomainService:
                         f"{price.currency_code}/an (aucun achat effectué)."
                     ),
                     name_servers=nameservers,
+                    privacy=privacy,
                 )
 
             logger.info("Domain registration started for %s — waiting for completion...", domain)
@@ -489,6 +700,7 @@ class DomainService:
                 zone_name=zone_name,
                 name_servers=nameservers,
                 zone_created=zone_created,
+                privacy=privacy,
             )
 
         except Exception as exc:
